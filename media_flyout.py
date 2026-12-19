@@ -34,12 +34,15 @@ import asyncio
 import logging
 import threading
 import ctypes
+import hmac
+import secrets
 import base64
 import difflib
 import urllib.request
 import urllib.parse
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
@@ -55,7 +58,7 @@ from PySide6.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QPushButton, QSlider, QSystemTrayIcon, QMenu, QFrame,
                                QSizePolicy, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
-                               QDialog, QLineEdit, QListWidget, QListWidgetItem, QInputDialog)
+                               QDialog, QLineEdit, QListWidget, QListWidgetItem, QInputDialog, QMessageBox)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 try:
@@ -118,6 +121,8 @@ SPOTIFY_KEY_ENABLED = "spotify_lyrics"      # QSettings: روشن/خاموش
 SPOTIFY_KEY_BROWSER = "spotify_any_browser" # QSettings: برای همهٔ تب‌های مرورگر هم امتحان شود
 SPOTIFY_KEY_COOKIE = "spotify_sp_dc_enc"    # QSettings: کوکی رمزنگاری‌شده با DPAPI
 SPOTIFY_BLOCK_SEC = 120                     # بعد از خطای توکن، این مدت دوباره تلاش نمی‌شود
+BRIDGE_PORT = 38417                         # پل افزونهٔ کروم (فقط 127.0.0.1)
+MAX_SONG_MIN = 20                           # بلندتر از این (دقیقه) = آهنگ نیست؛ لیریک دنبالش نمی‌گردد
 MIN_FALLBACK_LINES = 4     # لیریک پشتیبان با کمتر از این تعداد خط زمان‌دار پذیرفته نمی‌شود
 
 KNOWN_APPS = {
@@ -1405,6 +1410,11 @@ QPushButton#ctl2:hover { background:rgba(255,255,255,36); }
 QPushButton#ctl2:disabled { color:rgba(255,255,255,70); }
 QPushButton#play2 { font-size:17px; color:#000000; background:#ffffff; border-radius:22px; }
 QPushButton#play2:hover { background:rgba(255,255,255,215); }
+QPushButton#lyr_tog { font-family:"Segoe UI Symbol","Segoe UI"; font-size:16px; color:#ffffff;
+    background:transparent; border:none; border-radius:15px; }
+QPushButton#lyr_tog:hover { background:rgba(255,255,255,36); }
+QPushButton#lyr_tog[off="true"] { color:rgba(255,255,255,110); }
+QPushButton#lyr_tog:disabled { color:rgba(255,255,255,70); }
 
 #info { background:transparent; border:1px solid rgba(255,255,255,28); border-radius:14px; }
 #cover { background:rgba(255,255,255,22); border-radius:10px; color:rgba(255,255,255,150); font-size:40px; }
@@ -1429,6 +1439,38 @@ def make_btn(glyph, name, size, cb):
     b.setFocusPolicy(Qt.NoFocus)
     b.clicked.connect(cb)
     return b
+
+
+class LyricToggle(QPushButton):
+    """♪ ؛ با کلیک، لیریک «همین آهنگ» قطع/وصل می‌شود. در حالت قطع، خط مورب روی آن می‌افتد."""
+    TIP_ON = "قطع لیریک همین آهنگ (برای آهنگ بعدی خودکار فعال می‌شود)"
+    TIP_OFF = "لیریک این آهنگ قطع است — کلیک برای وصل کردن دوباره"
+
+    def __init__(self, cb):
+        super().__init__("\u266A")
+        self.setObjectName("lyr_tog")
+        self.setFixedSize(36, 30)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setToolTip(self.TIP_ON)
+        self._off = False
+        self.clicked.connect(cb)
+
+    def set_off(self, off: bool):
+        self._off = bool(off)
+        self.setProperty("off", self._off)
+        self.setToolTip(self.TIP_OFF if self._off else self.TIP_ON)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._off:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(255, 255, 255, 210), 2))
+            p.drawLine(11, self.height() - 8, self.width() - 11, 8)
 
 
 class Elided(QLabel):
@@ -1716,6 +1758,716 @@ class InfoPopup(QWidget):
         self.hide()
 
 
+EXT_FILES = {
+    'manifest.json': r'''{
+  "manifest_version": 3,
+  "name": "Media Flyout - Spotify queue bridge",
+  "version": "1.0.0",
+  "description": "Sends the Spotify web player queue to the local Media Flyout app (127.0.0.1 only) and lets you pick a track from it.",
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    { "matches": ["https://open.spotify.com/*"], "js": ["config.js", "content.js"], "run_at": "document_idle" }
+  ]
+}
+''',
+    'background.js': r'''// Media Flyout - Spotify queue bridge (service worker): relays page snapshots to the local app.
+importScripts("config.js");
+
+const BASE = "http://127.0.0.1:" + MF_CONFIG.port;
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.type !== "tick") return false;
+  const payload = Object.assign({}, msg.payload, { tab: sender && sender.tab ? sender.tab.id : 0 });
+  fetch(BASE + "/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MF-Secret": MF_CONFIG.secret },
+    body: JSON.stringify(payload),
+  })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+    .then((j) => sendResponse({ ok: true, commands: j.commands || [] }))
+    .catch((e) => sendResponse({ ok: false, error: String(e) }));
+  return true;   // async response
+});
+''',
+    'content.js': r'''// Media Flyout - Spotify queue bridge (content script, runs on open.spotify.com)
+(() => {
+  "use strict";
+  if (window.__mfBridgeLoaded) return;
+  window.__mfBridgeLoaded = true;
+
+  const TICK_MS = 1000;
+  const pending = [];                 // results of executed commands, reported on the next tick
+  let busy = false, dead = false, lastHash = "", lastOpen = 0;
+
+  const T = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  const uniq = (a) => Array.from(new Set(a));
+  const QUEUE_SCOPE = 'aside, [data-testid*="queue" i], [aria-label*="queue" i], [data-testid*="NPV" i]';
+
+  const HEAD_RE = /^(Now playing|Next in queue|Next from|Next up|Playing next)/i;
+  const NOISE_RE = /^(E|Explicit|\d{1,2}:\d{2}(:\d{2})?|Play .*|Add to .*|More .*)$/i;
+
+  function leafLines(el) {
+    const out = [];
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      const t = T(n.nodeValue);
+      if (t && !NOISE_RE.test(t) && !(n.parentElement && n.parentElement.closest("button"))) out.push(t);
+    }
+    return out;
+  }
+
+  function findHeads() {
+    return Array.from(document.querySelectorAll("h1, h2, h3, h4, span, div, p")).filter(
+      (e) => e.children.length === 0 && T(e.textContent).length < 120 && HEAD_RE.test(T(e.textContent)));
+  }
+
+  function genericRows() {
+    let region = null;
+    for (const h of findHeads()) {
+      let a = h;
+      while (a && a !== document.body && a.querySelectorAll("img").length < 3) a = a.parentElement;
+      if (a && a !== document.body) { region = a; break; }
+    }
+    if (!region) return [];
+    const rows = [];
+    region.querySelectorAll("img").forEach((img) => {
+      let r = img;
+      while (r.parentElement && r.parentElement !== region.parentElement) {
+        const sibs = Array.from(r.parentElement.children).filter((c) => c.querySelector("img"));
+        if (sibs.length >= 3) break;
+        r = r.parentElement;
+      }
+      if (rows.indexOf(r) >= 0) return;
+      const lines = leafLines(r);
+      if (lines.length < 1 || lines.length > 6) return;
+      if (lines.some((l) => HEAD_RE.test(l))) return;
+      rows.push(r);
+    });
+    return rows;
+  }
+
+  function queueButton() {
+    return document.querySelector('[data-testid="control-button-queue"]')
+      || document.querySelector('button[aria-label="Queue" i]')
+      || Array.from(document.querySelectorAll("button[aria-label]"))
+           .find((b) => /queue/i.test(b.getAttribute("aria-label") || ""))
+      || null;
+  }
+
+  function rowOf(a) {
+    return a.closest('[data-testid="tracklist-row"], [role="row"], [role="listitem"], li')
+      || (a.parentElement && a.parentElement.parentElement) || a;
+  }
+
+  function queueRows() {
+    const sel = '[data-testid="tracklist-row"]';
+    let rows = Array.from(document.querySelectorAll(sel)).filter((r) => r.closest(QUEUE_SCOPE));
+    if (!rows.length && location.pathname.indexOf("/queue") === 0) {
+      rows = Array.from(document.querySelectorAll(sel));
+    }
+    if (!rows.length) {
+      const q = QUEUE_SCOPE.split(",").map((s) => s.trim() + ' a[href*="/track/"]').join(",");
+      rows = uniq(Array.from(document.querySelectorAll(q)).map(rowOf));
+    }
+    rows = rows.filter((r) => r.querySelector('a[href*="/track/"]'));
+    return rows.length ? rows : genericRows();       // آخرین راه: تشخیص ساختاری بدون نام‌های داخلی
+  }
+
+  function queueIsOpen() {
+    return queueRows().length > 0 || findHeads().length > 0;
+  }
+
+  function parseRow(row) {
+    const tl = row.querySelector('a[href*="/track/"]');
+    const m = tl ? (tl.getAttribute("href") || "").match(/\/track\/([A-Za-z0-9]+)/) : null;
+    const artists = Array.from(row.querySelectorAll('a[href*="/artist/"]')).map((a) => T(a.textContent)).filter(Boolean);
+    let title = tl ? T(tl.textContent) : "";
+    if (!title) {
+      const lines = leafLines(row);
+      title = lines[0] || "";
+      if (!artists.length && lines.length > 1) artists.push(T(lines.slice(1).join(" ")).replace(/\s+,/g, ","));
+    }
+    return { id: m ? m[1] : "", title: title, artist: uniq(artists).join(", ") };
+  }
+
+  function nowPlaying() {
+    let title = "", artist = "";
+    try {
+      const md = navigator.mediaSession && navigator.mediaSession.metadata;
+      if (md) { title = T(md.title); artist = T(md.artist); }
+    } catch (e) { /* ignore */ }
+    if (!title) {
+      const t = document.querySelector('[data-testid="context-item-link"]');
+      if (t) title = T(t.textContent);
+    }
+    if (!artist) {
+      const a = document.querySelector('[data-testid="context-item-info-artist"]');
+      if (a) artist = T(a.textContent);
+    }
+    const pp = document.querySelector('[data-testid="control-button-playpause"]');
+    const label = pp ? (pp.getAttribute("aria-label") || "") : "";
+    return { title: title, artist: artist, playing: /^pause/i.test(label) };
+  }
+
+  function contextLabel() {
+    try {
+      const aside = document.querySelector("aside");
+      if (!aside) return "";
+      const el = Array.from(aside.querySelectorAll("span, div, h2, h3, p, a")).find(
+        (e) => e.children.length <= 2 && /^Next from/i.test(T(e.textContent)) && T(e.textContent).length < 120);
+      return el ? T(el.textContent) : "";
+    } catch (e) { return ""; }
+  }
+
+  function snapshot() {
+    const np = nowPlaying();
+    const items = queueRows().slice(0, 80).map(parseRow).filter((it) => it.title);
+    return {
+      v: 1, path: location.pathname, playing: np.playing,
+      now: { title: np.title, artist: np.artist },
+      queue_open: queueIsOpen(), can_open: !!queueButton(),
+      context: contextLabel(), items: items,
+    };
+  }
+
+  function activate(row) {
+    const r = row.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, composed: true, view: window, button: 0,
+                clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    ["pointerover", "mouseover", "pointerenter", "mouseenter", "pointermove", "mousemove"]
+      .forEach((t) => row.dispatchEvent(new MouseEvent(t, o)));
+    const btn = row.querySelector('button[aria-label^="Play" i]');
+    if (btn) { btn.click(); return "play-button"; }
+    ["mousedown", "mouseup", "click", "mousedown", "mouseup", "click"].forEach((t, i) =>
+      row.dispatchEvent(new MouseEvent(t, Object.assign({ detail: i < 3 ? 1 : 2 }, o))));
+    row.dispatchEvent(new MouseEvent("dblclick", Object.assign({ detail: 2 }, o)));
+    return "dblclick";
+  }
+
+  function sameItem(it, want) {
+    if (want.id) return it.id === want.id;
+    return !!want.title && it.title === want.title && it.artist === want.artist;
+  }
+
+  function clean(el, max) {
+    const c = el.cloneNode(true);
+    c.querySelectorAll("*").forEach((n) => {
+      n.removeAttribute("style");
+      ["src", "srcset", "data-src"].forEach((a) => n.removeAttribute(a));
+      const cls = n.getAttribute("class");
+      if (cls && cls.length > 60) n.setAttribute("class", cls.slice(0, 60) + "...");
+    });
+    c.querySelectorAll("svg").forEach((x) => { x.innerHTML = ""; });
+    return c.outerHTML.slice(0, max);
+  }
+
+  function regionOfHeads() {
+    for (const h of findHeads()) {
+      let a = h;
+      while (a && a !== document.body && a.querySelectorAll("img").length < 3) a = a.parentElement;
+      if (a && a !== document.body) return a;
+    }
+    return null;
+  }
+
+  function diagnose() {
+    const counts = {};
+    document.querySelectorAll("[data-testid]").forEach((e) => {
+      const k = e.getAttribute("data-testid");
+      counts[k] = (counts[k] || 0) + 1;
+    });
+    const interesting = Object.keys(counts)
+      .filter((k) => /queue|tracklist|npv|now-?playing|playlist|row|context|control-button/i.test(k))
+      .sort().slice(0, 80).map((k) => k + " x" + counts[k]);
+    const asides = Array.from(document.querySelectorAll("aside")).map((a) => ({
+      label: a.getAttribute("aria-label"), testid: a.getAttribute("data-testid"),
+      rows: a.querySelectorAll('[data-testid="tracklist-row"]').length,
+      trackLinks: a.querySelectorAll('a[href*="/track/"]').length }));
+    const qb = queueButton();
+    const rows = queueRows();
+    return {
+      url: location.pathname, interesting: interesting, asides: asides,
+      queueButton: qb ? { testid: qb.getAttribute("data-testid"), label: qb.getAttribute("aria-label"),
+                          pressed: qb.getAttribute("aria-pressed"), active: qb.getAttribute("data-active") } : null,
+      rowCount: rows.length,
+      genericRowCount: genericRows().length,
+      headings: findHeads().slice(0, 6).map((h) => T(h.textContent)),
+      firstRowHtml: rows[0] ? clean(rows[0], 3500) : "",
+      regionHtml: (function () { const r = regionOfHeads(); return r ? clean(r, 14000) : ""; })(),
+      snapshot: snapshot(),
+    };
+  }
+
+  function run(cmd) {
+    const res = { cid: cmd.cid, type: cmd.type, ok: false, info: "" };
+    try {
+      if (cmd.type === "open_queue") {
+        if (queueIsOpen()) { res.ok = true; res.info = "already open"; return res; }
+        if (Date.now() - lastOpen < 2500) { res.ok = true; res.info = "just clicked"; return res; }
+        const b = queueButton();
+        if (!b) { res.info = "queue button not found"; return res; }
+        lastOpen = Date.now();
+        b.click(); res.ok = true; res.info = "clicked queue button"; return res;
+      }
+      if (cmd.type === "play") {
+        const rows = queueRows();
+        const want = cmd.track || {};
+        let row = rows[cmd.index];
+        if (!(row && sameItem(parseRow(row), want))) row = rows.find((r) => sameItem(parseRow(r), want));
+        if (!row) { res.info = "row not found (list changed)"; return res; }
+        res.info = activate(row); res.ok = true; return res;
+      }
+      if (cmd.type === "diagnose") { res.ok = true; res.report = diagnose(); return res; }
+      res.info = "unknown command";
+    } catch (e) { res.info = "error: " + e; }
+    return res;
+  }
+
+  async function tick() {
+    if (busy || dead) return;
+    busy = true;
+    try {
+      const snap = snapshot();
+      lastHash = JSON.stringify(snap);
+      const resp = await chrome.runtime.sendMessage({ type: "tick", payload: { snap: snap, results: pending.splice(0) } });
+      if (resp && resp.ok && Array.isArray(resp.commands) && resp.commands.length) {
+        for (const c of resp.commands) pending.push(run(c));
+        setTimeout(tick, 350);       // report the outcome / the new state quickly
+      }
+    } catch (e) {
+      if (/context invalidated/i.test(String(e))) dead = true;   // the extension was reloaded
+    } finally { busy = false; }
+  }
+
+  setInterval(tick, TICK_MS);
+  let timer = 0;
+  new MutationObserver(() => {
+    if (timer || dead) return;
+    timer = setTimeout(() => {
+      timer = 0;
+      try { if (JSON.stringify(snapshot()) !== lastHash) tick(); } catch (e) { /* ignore */ }
+    }, 400);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  tick();
+})();
+''',
+}
+
+
+# ----------------------------------------------------------------------------
+# پل افزونهٔ کروم ↔ برنامه (صف اسپاتیفای وب‌پلیر)
+# ----------------------------------------------------------------------------
+class SpotifyBridge(QObject):
+    """سرور HTTP محلی (فقط 127.0.0.1) که افزونهٔ کروم به آن snapshot صفحهٔ اسپاتیفای را می‌فرستد
+    و دستورها (پخش فلان ردیف، باز کردن صف، عیب‌یابی) را از آن می‌گیرد."""
+    state_changed = Signal()
+    notice = Signal(str)
+    setup_requested = Signal()
+    _result = Signal(object)
+
+    def __init__(self, settings: QSettings):
+        super().__init__()
+        self._s = settings
+        self._lock = threading.Lock()
+        self._server = None
+        self._cmds = []
+        self._seq = 0
+        self._tabs = {}
+        self.active_tab = None
+        self.snap = None
+        self._sig = ""
+        self.last_seen = 0.0
+        self._was_connected = False
+        try:
+            self.port = int(settings.value("bridge_port", BRIDGE_PORT))
+        except (TypeError, ValueError):
+            self.port = BRIDGE_PORT
+        sec = str(settings.value("bridge_secret", "") or "")
+        if len(sec) < 20:
+            sec = secrets.token_urlsafe(24)
+            settings.setValue("bridge_secret", sec)
+        self.secret = sec
+        self._result.connect(self._on_result)
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._check_conn)
+        self._timer.start()
+
+    # --- وضعیت ----------------------------------------------------------------
+    @property
+    def enabled(self) -> bool:
+        return to_bool(self._s.value("queue_bridge", "false"), False)
+
+    def running(self) -> bool:
+        return self._server is not None
+
+    def connected(self) -> bool:
+        return self._server is not None and (time.time() - self.last_seen) < 4.0
+
+    def _check_conn(self):
+        c = self.connected()
+        if c != self._was_connected:
+            self._was_connected = c
+            if not c:
+                self.snap, self._sig = None, ""
+            self.state_changed.emit()
+
+    # --- سرور -------------------------------------------------------------------
+    def start(self) -> bool:
+        if self._server is not None:
+            return True
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
+        except OSError as e:
+            log.info("bridge: cannot listen on 127.0.0.1:%s (%s)", self.port, e)
+            return False
+        srv.daemon_threads = True
+        self._server = srv
+        threading.Thread(target=srv.serve_forever, name="mf-bridge", daemon=True).start()
+        log.info("bridge: listening on 127.0.0.1:%s", self.port)
+        return True
+
+    def stop(self):
+        srv, self._server = self._server, None
+        if srv is not None:
+            def _close():
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_close, daemon=True).start()
+        self.snap, self._sig, self.last_seen = None, "", 0.0
+        self.state_changed.emit()
+
+    def set_enabled(self, on: bool) -> bool:
+        self._s.setValue("queue_bridge", "true" if on else "false")
+        if on:
+            return self.start()
+        self.stop()
+        return True
+
+    def setup(self) -> str:
+        """روشن کردن پل + ساخت پوشهٔ افزونه (با پورت و رمز همین نصب)."""
+        self.set_enabled(True)
+        return self.export_extension()
+
+    def export_extension(self) -> str:
+        d = os.path.join(DATA_DIR, "chrome_extension")
+        os.makedirs(d, exist_ok=True)
+        files = dict(EXT_FILES)
+        files["config.js"] = "const MF_CONFIG = " + json.dumps({"port": self.port, "secret": self.secret}) + ";\n"
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        return d
+
+    def _make_handler(self):
+        bridge = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _cors(self):
+                origin = self.headers.get("Origin") or ""
+                if origin.startswith("chrome-extension://"):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, X-MF-Secret")
+                    self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+
+            def _send(self, code, obj):
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._cors()
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _host_ok(self):
+                host = (self.headers.get("Host") or "").lower()
+                return host in (f"127.0.0.1:{bridge.port}", f"localhost:{bridge.port}")
+
+            def _authorized(self):
+                if not self._host_ok():
+                    return False
+                origin = self.headers.get("Origin")
+                if origin and not origin.startswith("chrome-extension://"):
+                    return False                     # صفحهٔ وب معمولی نمی‌تواند حرف بزند
+                got = (self.headers.get("X-MF-Secret") or "").encode("utf-8")
+                return hmac.compare_digest(got, bridge.secret.encode("utf-8"))
+
+            def do_OPTIONS(self):
+                self.send_response(204 if self._host_ok() else 403)
+                self.send_header("Content-Length", "0")
+                if self._host_ok():
+                    self._cors()
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path != "/state" or not self._authorized():
+                    self._send(403, {"ok": False})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n <= 0 or n > 2_000_000:
+                        self._send(413, {"ok": False})
+                        return
+                    payload = json.loads(self.rfile.read(n).decode("utf-8", "replace"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("payload")
+                except Exception:
+                    self._send(400, {"ok": False})
+                    return
+                self._send(200, {"ok": True, "commands": bridge.on_post(payload)})
+
+            def do_GET(self):
+                self._send(403, {"ok": False})
+
+        return H
+
+    # --- ورودی از افزونه (thread سرور) -----------------------------------------------
+    def on_post(self, payload):
+        now = time.time()
+        tab = payload.get("tab", 0)
+        snap = payload.get("snap")
+        snap = snap if isinstance(snap, dict) else {}
+        changed = False
+        with self._lock:
+            self.last_seen = now
+            self._tabs[tab] = (now, bool(snap.get("playing")))
+            self._tabs = {k: v for k, v in self._tabs.items() if now - v[0] < 10}
+            playing = [k for k, v in self._tabs.items() if v[1]]
+            if self.active_tab not in self._tabs:
+                self.active_tab = None
+            if playing and self.active_tab not in playing:
+                self.active_tab = max(playing, key=lambda k: self._tabs[k][0])
+            elif self.active_tab is None and self._tabs:
+                self.active_tab = max(self._tabs, key=lambda k: self._tabs[k][0])
+            cmds = []
+            if tab == self.active_tab:
+                sig = json.dumps(snap, sort_keys=True, ensure_ascii=False)
+                if sig != self._sig:
+                    self._sig, self.snap, changed = sig, snap, True
+                if self._cmds:
+                    cmds, self._cmds = self._cmds, []
+        for r in payload.get("results") or []:
+            if isinstance(r, dict):
+                self._result.emit(r)
+        if changed:
+            self.state_changed.emit()
+        return cmds
+
+    def send(self, ctype, **kw):
+        with self._lock:
+            self._seq += 1
+            self._cmds = [c for c in self._cmds if c["type"] != ctype]
+            self._cmds.append(dict(kw, cid=self._seq, type=ctype))
+            return self._seq
+
+    def _on_result(self, r):
+        """(thread اصلی) نتیجهٔ اجرای دستور در صفحه."""
+        if r.get("type") == "diagnose" and r.get("report"):
+            path = os.path.join(DATA_DIR, "queue_debug.json")
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(r["report"], f, ensure_ascii=False, indent=1)
+                self.notice.emit("گزارش عیب‌یابی ذخیره شد: " + path)
+            except OSError as e:
+                self.notice.emit(f"ذخیرهٔ گزارش ناموفق: {e}")
+        elif not r.get("ok"):
+            log.info("bridge: command %s failed: %s", r.get("type"), r.get("info"))
+            self.notice.emit("اسپاتیفای: " + str(r.get("info") or "دستور اجرا نشد"))
+
+
+QP_W, QP_SH = 340, 12
+QP_QSS = """
+#qp_root { background:rgba(28,28,28,246); border:1px solid rgba(255,255,255,34); border-radius:14px; }
+#qp_title { color:#ffffff; font-size:14px; font-weight:600; }
+#qp_ctx { color:rgba(255,255,255,150); font-size:11px; }
+#qp_status { color:rgba(255,255,255,190); font-size:12px; }
+QListWidget#qp_list { background:transparent; border:none; outline:none; color:#ffffff; font-size:13px; }
+QListWidget#qp_list::item { padding:7px 8px; border-radius:8px; }
+QListWidget#qp_list::item:hover { background:rgba(255,255,255,30); }
+QListWidget#qp_list::item:selected { background:rgba(255,255,255,30); color:#ffffff; }
+QPushButton#qp_btn { color:#000000; background:#ffffff; border:none; border-radius:10px;
+                     padding:7px 12px; font-size:12px; }
+QPushButton#qp_btn:hover { background:rgba(255,255,255,215); }
+"""
+
+
+class QueuePanel(QWidget):
+    """لیست «بعدی در صف» اسپاتیفای (از افزونهٔ کروم)؛ کلیک روی هر ردیف = پخش همان آهنگ."""
+
+    def __init__(self, bridge: SpotifyBridge, settings: QSettings):
+        super().__init__(None, Qt.Popup | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet(QP_QSS)
+        self.setLayoutDirection(Qt.RightToLeft)
+        self.bridge, self._settings = bridge, settings
+        self._hidden_at = 0.0
+        self._sig = None
+        self._mode = None
+        self._asked_open = 0.0
+        self._items = []
+        self._cur_idx = -1
+        self.setFixedWidth(QP_W + 2 * QP_SH)
+
+        root = QFrame()
+        root.setObjectName("qp_root")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        root.setGraphicsEffect(shadow)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(QP_SH, QP_SH, QP_SH, QP_SH)
+        outer.addWidget(root)
+
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        self.title = QLabel("صف پخش اسپاتیفای")
+        self.title.setObjectName("qp_title")
+        self.ctx = QLabel("")
+        self.ctx.setObjectName("qp_ctx")
+        self.ctx.setWordWrap(True)
+        self.list = QListWidget()
+        self.list.setObjectName("qp_list")
+        self.list.setLayoutDirection(Qt.LeftToRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.status = QLabel("")
+        self.status.setObjectName("qp_status")
+        self.status.setWordWrap(True)
+        self.btn = QPushButton("")
+        self.btn.setObjectName("qp_btn")
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.setFocusPolicy(Qt.NoFocus)
+        self.btn.clicked.connect(self._on_btn)
+        self.btn.hide()
+        for w in (self.title, self.ctx, self.list, self.status, self.btn):
+            lay.addWidget(w)
+        lay.setStretchFactor(self.list, 1)
+
+        self.list.itemClicked.connect(self._picked)
+        bridge.state_changed.connect(self.refresh)
+        bridge.notice.connect(self._on_notice)
+
+    # --- نمایش ----------------------------------------------------------------------
+    def toggle_for(self, strip):
+        if self.isVisible():
+            self.hide()
+            return
+        if time.monotonic() - self._hidden_at < 0.3:
+            return                                   # همان کلیکی که پاپ‌آپ را بست
+        g = pick_screen(self._settings).availableGeometry()
+        h = max(280, min(560, int(g.height() * 0.7)))
+        self.setFixedHeight(h + 2 * QP_SH)
+        x = strip.x() + STRIP_SH - self.width() + QP_SH - 6
+        y = strip.y() + strip.height() // 2 - self.height() // 2
+        y = min(max(y, g.top()), g.bottom() + 1 - self.height())
+        x = max(x, g.left())
+        self.move(x, y)
+        self._sig = None
+        self._asked_open = 0.0
+        self._fill()
+        self.show()
+        self.raise_()
+
+    def hideEvent(self, e):
+        self._hidden_at = time.monotonic()
+        super().hideEvent(e)
+
+    def refresh(self):
+        if self.isVisible():
+            self._fill()
+
+    def _fill(self):
+        b = self.bridge
+        snap = b.snap if b.connected() else None
+        mode, msg, items, now_title, ctx = None, "", [], "", ""
+        if not b.enabled or not b.running():
+            mode, msg = "setup", "برای نمایش صف، یک افزونهٔ کوچک کروم لازم است (فقط یک‌بار نصب)."
+        elif snap is None:
+            mode, msg = "setup", ("افزونه وصل نیست. صفحهٔ open.spotify.com را در کروم باز کن یا Refresh بزن.\n"
+                                  "اگر هنوز نصبش نکرده‌ای، دکمهٔ پایین را بزن.")
+        elif not snap.get("queue_open"):
+            mode = "open" if snap.get("can_open") else None
+            msg = ("صف در اسپاتیفای باز نیست." if snap.get("can_open")
+                   else "دکمهٔ Queue در صفحهٔ اسپاتیفای پیدا نشد.")
+        else:
+            items = [i for i in (snap.get("items") or []) if isinstance(i, dict)]
+            now = snap.get("now") or {}
+            now_title = (now.get("title") or "").strip()
+            ctx = snap.get("context") or ""
+            if not items:
+                msg = ("صف باز است ولی آهنگ‌ها شناسایی نشدند.\n"
+                       "از منوی tray گزینهٔ «عیب‌یابی صف اسپاتیفای» را بزن و گزارش را بفرست.")
+            elif not (items[0].get("title") or "").strip() == now_title and now_title:
+                ctx = ("در حال پخش: " + now_title + ((" — " + now["artist"]) if now.get("artist") else "")
+                       + ("\n" + ctx if ctx else ""))
+        sig = (mode, msg, ctx, now_title, tuple((i.get("id"), i.get("title"), i.get("artist")) for i in items))
+        if sig == self._sig:
+            return
+        self._sig = sig
+        self._mode, self._items = mode, items
+        self._cur_idx = 0 if items and now_title and (items[0].get("title") or "").strip() == now_title else -1
+
+        sb = self.list.verticalScrollBar().value()
+        self.list.clear()
+        for i, it in enumerate(items):
+            cur = (i == self._cur_idx)
+            text = ("▶  " if cur else "") + str(it.get("title") or "") + "\n" + str(it.get("artist") or "")
+            li = QListWidgetItem(text)
+            li.setData(Qt.UserRole, i)
+            if cur:
+                f = QFont(li.font())
+                f.setBold(True)
+                li.setFont(f)
+                li.setForeground(QColor("#1ed760"))
+            self.list.addItem(li)
+        self.list.verticalScrollBar().setValue(sb)
+        self.ctx.setText(ctx)
+        self.ctx.setVisible(bool(ctx))
+        self.list.setVisible(bool(items))
+        self.status.setText(msg if msg else f"{len(items)} آهنگ — برای پخش، روی آهنگ کلیک کن")
+        self.btn.setVisible(mode is not None)
+        if mode == "setup":
+            self.btn.setText("راه‌اندازی افزونهٔ کروم…")
+        elif mode == "open":
+            self.btn.setText("باز کردن صف در اسپاتیفای")
+            if time.monotonic() - self._asked_open > 3.0:
+                self._asked_open = time.monotonic()
+                self.bridge.send("open_queue")        # صف را خودکار باز می‌کنیم
+
+    def _on_btn(self):
+        if self._mode == "setup":
+            self.hide()
+            self.bridge.setup_requested.emit()
+        elif self._mode == "open":
+            self.bridge.send("open_queue")
+
+    def _picked(self, li):
+        i = li.data(Qt.UserRole)
+        if not isinstance(i, int) or i >= len(self._items) or i == self._cur_idx:
+            return
+        it = self._items[i]
+        self.bridge.send("play", index=i, track={"id": it.get("id") or "", "title": it.get("title") or "",
+                                                  "artist": it.get("artist") or ""})
+        self.status.setText("در حال پخش: " + str(it.get("title") or ""))
+
+    def _on_notice(self, msg):
+        if self.isVisible():
+            self.status.setText(msg)
+
+
 class Strip(QWidget):
     """نوار دائمی سمت راست: قبلی / پخش‌توقف / بعدی."""
 
@@ -1763,20 +2515,35 @@ class Strip(QWidget):
         self.b_prev = make_btn("\uE892", "ctl2", 40, lambda: self._cmd("prev"))
         self.b_play = make_btn("\uE768", "play2", 44, lambda: self._cmd("toggle"))
         self.b_next = make_btn("\uE893", "ctl2", 40, lambda: self._cmd("next"))
+        self.b_queue = make_btn("\uE8FD", "ctl2", 36, self._toggle_queue)
+        self.b_lyr = LyricToggle(self._toggle_lyrics)
+        self.queue_panel = None            # QueuePanel (بعداً وصل می‌شود)
 
         lay = QVBoxLayout(root)
         lay.setContentsMargins(4, 8, 4, 8)
         lay.setSpacing(4)
-        for b in (self.b_prev, self.b_play, self.b_next):
+        for b in (self.b_prev, self.b_play, self.b_next, self.b_queue, self.b_lyr):
             lay.addWidget(b, 0, Qt.AlignHCenter)
 
         self.setFixedSize(44 + 8 + 2 + 2 * STRIP_SH,
-                          40 + 44 + 40 + 8 + 16 + 2 + 2 * STRIP_SH)
+                          40 + 44 + 40 + 36 + 30 + 16 + 16 + 2 + 2 * STRIP_SH)
         backend.updated.connect(self.on_update)
 
     def _cmd(self, action):
         if self.key:
             self.backend.command(self.key, action)
+
+    def _toggle_lyrics(self):
+        if self.lyrics:
+            self.lyrics.toggle_skip()
+
+    def _toggle_queue(self):
+        if self.queue_panel:
+            self.popup.hide_popup()
+            self.queue_panel.toggle_for(self)
+
+    def set_lyrics_off(self, off: bool):
+        self.b_lyr.set_off(off)
 
     # --- نمایش ---------------------------------------------------------------
     def set_pref(self, on: bool):
@@ -1837,6 +2604,7 @@ class Strip(QWidget):
         self.b_play.setText("\uE769" if cur["playing"] else "\uE768")
         self.b_prev.setEnabled(cur["can_prev"])
         self.b_next.setEnabled(cur["can_next"])
+        self.b_lyr.setEnabled(bool(cur["title"]) and not (self.lyrics and self.lyrics.is_long(cur)))
         self.popup.apply(cur)
         if self.lyrics:
             self.lyrics.update(cur if self.active else None)
@@ -1860,7 +2628,8 @@ class Strip(QWidget):
 
     def enterEvent(self, e):
         self.keep_open()
-        if self.has_info and self._drag_dy is None and self.isVisible():
+        if (self.has_info and self._drag_dy is None and self.isVisible()
+                and not (self.queue_panel and self.queue_panel.isVisible())):
             self.popup.show_for(self)
         super().enterEvent(e)
 
@@ -2406,6 +3175,7 @@ class LyricsSearchDialog(QDialog):
 class LyricsController(QObject):
     """منطق لیریک: تشخیص آهنگ جدید، دریافت، و انتخاب خط فعلی با ساعت anchor."""
     lead_changed = Signal(int)
+    skip_changed = Signal(bool)      # لیریک «آهنگ فعلی» دستی قطع/وصل شد
 
     MSG_IDLE = "♪"
     MSG_LOADING = "…"
@@ -2430,6 +3200,11 @@ class LyricsController(QObject):
         self._fetched_dur = 0.0
         self._dur_refetched = False
         self._dlg = None
+        self._skip_ident = None             # آهنگی که کاربر لیریکش را قطع کرده
+        try:
+            self.max_song_sec = max(60, int(float(settings.value("max_song_min", MAX_SONG_MIN))) * 60)
+        except (TypeError, ValueError):
+            self.max_song_sec = MAX_SONG_MIN * 60
         try:
             self.lead_ms = int(settings.value("lead_ms", DEFAULT_LEAD_MS))
         except (TypeError, ValueError):
@@ -2454,6 +3229,24 @@ class LyricsController(QObject):
         bar.manual_search_requested.connect(self.manual_search)
 
     # --- ورودی از Strip -----------------------------------------------------------
+    def is_long(self, cur) -> bool:
+        """بیشتر از حد مجاز (پیش‌فرض ۲۰ دقیقه) = آهنگ نیست (فیلم/پادکست/…)."""
+        try:
+            return bool(cur) and float(cur.get("dur") or 0) > self.max_song_sec
+        except (TypeError, ValueError):
+            return False
+
+    def _clear_skip(self):
+        if self._skip_ident is not None:
+            self._skip_ident = None
+            self.skip_changed.emit(False)
+
+    def _enter_toolong(self):
+        self._cancel()
+        self.times, self.texts, self.shown = [], [], -2
+        self.state = "toolong"
+        self.bar.set_active(False)
+
     def update(self, cur):
         self.cur = cur
         if cur is None:
@@ -2461,12 +3254,18 @@ class LyricsController(QObject):
                 self.ident = None
                 self._cancel()
                 self.times, self.texts, self.shown, self.state = [], [], -2, "idle"
+            self._clear_skip()
             self.bar.set_active(False)
             return
-        self.bar.set_active(True)
+        long_now = self.is_long(cur)
+        self.bar.set_active(not long_now)
         if cur["ident"] != self.ident:
             self.ident = cur["ident"]
+            if self._skip_ident is not None and self._skip_ident != self.ident:
+                self._clear_skip()                  # آهنگ بعدی: دوباره دنبال لیریک می‌گردیم
             self._begin_track()
+        elif long_now and self.state != "toolong":
+            self._enter_toolong()                   # مدت آهنگ دیرتر معلوم شد و طولانی بود
         elif (self.state == "notfound" and self._fetched_dur <= 0 and cur["dur"] > 0
               and not self._dur_refetched):
             self._dur_refetched = True             # مدت آهنگ دیرتر معلوم شد → یک بار دوباره
@@ -2492,6 +3291,13 @@ class LyricsController(QObject):
             self.state = "idle"
             self.bar.set_line(self.MSG_IDLE, 0.55)
             return
+        if self.is_long(self.cur):
+            self._enter_toolong()
+            return
+        if self._skip_ident is not None and self._skip_ident == self.ident:
+            self.state = "skipped"
+            self.bar.set_line(self.MSG_IDLE, 0.55)
+            return
         self.state = "loading"
         self.bar.set_line(self.MSG_LOADING, 0.55)
         self.debounce.start(450)           # عنوان/خواننده/مدت فرصت کنند پایدار شوند
@@ -2503,7 +3309,9 @@ class LyricsController(QObject):
 
     def _start_fetch(self):
         c = self.cur
-        if not c or not c["title"]:
+        if not c or not c["title"] or self.is_long(c):
+            return
+        if self._skip_ident is not None and self._skip_ident == self.ident:
             return
         if c["dur"] <= 0 and self._dur_waits < 3:
             self._dur_waits += 1
@@ -2565,6 +3373,25 @@ class LyricsController(QObject):
         self.bar.set_line(text if text.strip() else "♪", 1.0)
 
     # --- عملیات کاربر ------------------------------------------------------------------
+    def toggle_skip(self):
+        """قطع/وصل لیریک فقط برای همین آهنگ؛ با عوض شدن آهنگ خودکار از بین می‌رود."""
+        c = self.cur
+        if not c or not c["title"] or self.is_long(c):
+            self.bar.toast("آهنگی برای قطع لیریک در حال پخش نیست")
+            return
+        if self._skip_ident is not None and self._skip_ident == self.ident:
+            self._clear_skip()
+            self.bar.toast("لیریک این آهنگ دوباره فعال شد")
+            self._begin_track()
+            return
+        self._cancel()
+        self._skip_ident = self.ident
+        self.times, self.texts, self.shown = [], [], -2
+        self.state = "skipped"
+        self.bar.set_line(self.MSG_IDLE, 0.55)
+        self.skip_changed.emit(True)
+        self.bar.toast("لیریک این آهنگ قطع شد (آهنگ بعدی دوباره فعال است)")
+
     def adjust_lead(self, step):
         self.lead_ms = max(-2000, min(3000, self.lead_ms + step))
         self._s.setValue("lead_ms", self.lead_ms)
@@ -2581,6 +3408,7 @@ class LyricsController(QObject):
             return
         if self.service.save_custom(self._meta(), text):
             self.bar.toast("لیریک سفارشی ذخیره شد")
+            self._clear_skip()
             self._retries, self._force = 0, False
             self._start_fetch()
         else:
@@ -2606,6 +3434,7 @@ class LyricsController(QObject):
                 self.bar.toast("ذخیرهٔ لیریک ناموفق بود")
                 return
             if self.ident == ident:
+                self._clear_skip()
                 self._retries, self._force = 0, False
                 self._start_fetch()
                 self.bar.toast("لیریک انتخابی ذخیره شد")
@@ -2625,8 +3454,9 @@ class LyricsController(QObject):
         dlg.activateWindow()
 
     def refetch(self):
-        if not self.cur or not self.cur["title"]:
+        if not self.cur or not self.cur["title"] or self.is_long(self.cur):
             return
+        self._clear_skip()
         self.times, self.texts, self.shown = [], [], -2
         self.bar.set_line(self.MSG_LOADING, 0.55)
         self._retries, self._force = 0, True
@@ -2724,6 +3554,7 @@ def main():
     bar = LyricsBar(settings, gate)
     lyrics = LyricsController(bar, service, settings)
     strip.lyrics = lyrics
+    lyrics.skip_changed.connect(strip.set_lyrics_off)
 
     tray = QSystemTrayIcon(make_icon(), app)
     tray.setToolTip("Media Flyout")
@@ -2800,8 +3631,57 @@ def main():
     act_sp_test.triggered.connect(service.spotify_selftest)
     service.sp_bridge.done.connect(lambda msg: tray.showMessage("Media Flyout", msg))
 
+    bridge = SpotifyBridge(settings)
+    panel = QueuePanel(bridge, settings)
+    strip.queue_panel = panel
+    if bridge.enabled and not bridge.start():
+        log.info("bridge: could not start (port busy?)")
+
+    def do_setup():
+        folder = bridge.setup()
+        try:
+            os.startfile(folder)
+        except Exception:
+            pass
+        box = QMessageBox(QMessageBox.Information, "افزونهٔ کروم برای صف اسپاتیفای",
+                          "افزونه ساخته شد و پوشه‌اش باز شد:\n" + folder +
+                          "\n\nنصب (فقط یک‌بار):\n"
+                          "۱) در کروم برو به  chrome://extensions\n"
+                          "۲) کلید Developer mode (بالا سمت راست) را روشن کن\n"
+                          "۳) Load unpacked را بزن و همین پوشه را انتخاب کن\n"
+                          "۴) صفحهٔ open.spotify.com را Refresh کن\n\n"
+                          "بعد، دکمهٔ لیست (☰) روی نوار پلیر را بزن.")
+        box.setLayoutDirection(Qt.RightToLeft)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.show()
+        keep_alive.append(box)
+
+    keep_alive = []
+    bridge.setup_requested.connect(do_setup)
+    bridge.notice.connect(lambda m: tray.showMessage("Media Flyout", m))
+
+    act_qb = QAction("پل افزونهٔ کروم برای صف اسپاتیفای (سرور محلی 127.0.0.1)", menu)
+    act_qb.setCheckable(True)
+    act_qb.setChecked(bridge.enabled)
+    act_qb.toggled.connect(bridge.set_enabled)
+    act_qsetup = QAction("ساخت/به‌روزرسانی افزونهٔ کروم برای صف اسپاتیفای…", menu)
+    act_qsetup.triggered.connect(do_setup)
+
+    def diagnose_queue():
+        if not bridge.connected():
+            tray.showMessage("Media Flyout", "افزونه وصل نیست؛ اول صفحهٔ اسپاتیفای را در کروم باز کن.")
+            return
+        bridge.send("diagnose")
+        tray.showMessage("Media Flyout", "درخواست عیب‌یابی ارسال شد؛ چند ثانیه صبر کن.")
+
+    act_qdiag = QAction("عیب‌یابی صف اسپاتیفای (ذخیرهٔ گزارش)", menu)
+    act_qdiag.triggered.connect(diagnose_queue)
+
     act_manual = QAction("جستجوی دستی لیریک آهنگ فعلی…", menu)
     act_manual.triggered.connect(lyrics.manual_search)
+    act_skip = QAction("قطع/وصل لیریک آهنگ فعلی", menu)
+    act_skip.triggered.connect(lyrics.toggle_skip)
 
     act_lead = QAction(f"تأخیر لیریک: {lyrics.lead_ms:+d}ms  (چرخ ماوس روی نوار لیریک)", menu)
     act_lead.setEnabled(False)
@@ -2842,7 +3722,7 @@ def main():
     for a in (act_strip, act_lyrics, act_tb, act_wider, act_narrow):
         menu.addAction(a)
     menu.addSeparator()
-    for a in (act_manual, act_sp, act_sp_br, act_sp_cookie, act_sp_test, act_lead, act_early, act_late, act_lead_reset):
+    for a in (act_manual, act_skip, act_qb, act_qsetup, act_qdiag, act_sp, act_sp_br, act_sp_cookie, act_sp_test, act_lead, act_early, act_late, act_lead_reset):
         menu.addAction(a)
     menu.addSeparator()
     for a in (act_fs, act_screen, act_auto, act_log):
