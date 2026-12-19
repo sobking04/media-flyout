@@ -5,3 +5,7 @@ winrt-Windows.Foundation.Collections
 winrt-Windows.Media
 winrt-Windows.Media.Control
 winrt-Windows.Storage.Streams
+
+# Optional: Spotify lyrics fallback (see README, read the warning first).
+# Install it only if you want that feature:  python -m pip install -U spotifyscraper
+# spotifyscraper>=3.9
